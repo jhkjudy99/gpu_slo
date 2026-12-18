@@ -40,13 +40,18 @@ import uuid
 import sys
 import time
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 from typing import Any, AsyncIterator
 
 SIZES = ("S", "M", "L")
 RATES = ("LOW", "MEDIUM", "HIGH")
 BURSTS = ("SMOOTH", "POISSON", "BURSTY")
+
+
+def log_timestamp() -> str:
+    """Console timestamp in KST; persisted measurement timestamps remain UTC."""
+    return datetime.now(timezone(timedelta(hours=9))).isoformat(timespec="seconds")
 
 
 def load_dotenv(path: Path, required: bool = False) -> None:
@@ -648,7 +653,7 @@ def summarize(case: Case, rows: list[dict], schedule: list[float], duration: flo
 
 
 async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
-                   directory: Path) -> dict:
+                   directory: Path, *, progress_interval: float = 10.0) -> dict:
     '''
     prompt 준비와 warmup 뒤 open-loop 도착 스케줄로 측정 요청을 전송합니다.
     응답을 기다린 뒤 다음 요청을 보내지 않고 예정 시각마다 별도 task를 만듭니다.
@@ -675,6 +680,36 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
     origin = time.perf_counter()
     timed_out = False
     interrupted = False
+    total = len(schedule)
+
+    def report_progress(stage: str) -> None:
+        # Client tasks can still be waiting for MAX_CONCURRENCY; these counts
+        # do not represent HTTP requests sent or server-side running requests.
+        launched = len(tasks)
+        finished = len(records)
+        succeeded = sum(row["success"] for row in records)
+        pending = sum(not task.done() for task in tasks)
+        percent = finished / total * 100 if total else 100.0
+        print(
+            f"[{log_timestamp()}] {case.name}: measurement {stage} "
+            f"elapsed={time.perf_counter() - origin:.1f}s "
+            f"launched={launched}/{total} finished={finished}/{total} ({percent:.1f}%) "
+            f"ok={succeeded} failed={finished - succeeded} "
+            f"client_pending={pending} not_launched={total - launched}",
+            flush=True,
+        )
+
+    async def periodic_progress() -> None:
+        while True:
+            await asyncio.sleep(progress_interval)
+            report_progress("injecting" if len(tasks) < total else "draining")
+
+    print(
+        f"[{log_timestamp()}] {case.name}: measurement START "
+        f"requests={total} target_rps={case.rps:g} "
+        f"planned_last_arrival={schedule[-1] if schedule else 0:.1f}s",
+        flush=True,
+    )
     with (directory / "requests.jsonl").open("w", encoding="utf-8") as sink:
         async def produce() -> None:
             '''절대 예정 시각 기준으로 task를 만들고 마지막에 전체 응답 완료를 기다립니다.'''
@@ -686,7 +721,10 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
                 tasks.append(asyncio.create_task(send_request(
                     session, cfg, prepared[index], offset, origin, semaphore, sink, records)))
                 await asyncio.sleep(0)
+            report_progress("injection_complete")
             await asyncio.gather(*tasks)
+        progress_task = (asyncio.create_task(periodic_progress())
+                         if progress_interval > 0 else None)
         try:
             if cfg.timeout:
                 await asyncio.wait_for(produce(), timeout=cfg.timeout)
@@ -700,6 +738,9 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
             for task in tasks:
                 if not task.done():
                     task.cancel()
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
     result = summarize(case, records, schedule, time.perf_counter() - origin, timed_out)
@@ -709,6 +750,7 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
         result["status"] = "interrupted"
     result["errors_sample"] = [row["error"] for row in records if row["error"]][:5]
     write_json(directory / "benchmark.json", result)
+    report_progress(f"END status={result['status']}")
     if interrupted:
         raise asyncio.CancelledError
     return result
@@ -775,7 +817,9 @@ async def run_experiments(cfg: Config, root: Path) -> int:
                 result = {"status": "planned"}
                 try:
                     if not cfg.dry_run:
-                        result = await run_case(session, cfg, case, pool, directory)
+                        result = await run_case(
+                            session, cfg, case, pool, directory,
+                            progress_interval=number("PROGRESS_INTERVAL_SECONDS", 10, allow_zero=True))
                         if result["status"] != "ok":
                             error = (f"completed={result['completed']}/{cfg.num_prompts}; "
                                      f"length_mismatch={result['length_mismatch_count']}; "

@@ -112,7 +112,9 @@ def plan(args):
                 idle_stable_seconds=lg.number('IDLE_STABLE_SECONDS', 3),
                 idle_poll_seconds=lg.number('IDLE_POLL_SECONDS', 1),
                 baseline_settle_seconds=lg.number('BASELINE_SETTLE_SECONDS', 2, allow_zero=True),
-                metrics_poll_seconds=lg.number('METRICS_POLL_SECONDS', 1), created_at_utc=now())
+                metrics_poll_seconds=lg.number('METRICS_POLL_SECONDS', 1),
+                progress_interval_seconds=lg.number('PROGRESS_INTERVAL_SECONDS', 10, allow_zero=True),
+                created_at_utc=now())
     # 캐시 재사용은 서버 시작 옵션에서 비활성화합니다. request salt는 추가 격리 수단입니다.
     data['warmup_spec_sha256'] = digest(warm)
     lg.write_json(root / 'plan.json', data)
@@ -308,8 +310,11 @@ async def perform_case(args):
     directory = root / case.name
     directory.mkdir(exist_ok=True)
     (directory / 'worker.pid').write_text(str(os.getpid()))
+    case_started = time.monotonic()
+    phase_started = case_started
+    case_label = f'[{args.index + 1}/{len(cfg.cases)}] {case.name}'
     status = dict(case=case.name, index=args.index, status='preparing', events=[],
-                  warmup_spec_sha256=data['warmup_spec_sha256'])
+                  started_at_utc=now(), warmup_spec_sha256=data['warmup_spec_sha256'])
     state = {'phase': 'readiness', 'stop': False, 'metrics_errors': 0}
     trace = aiohttp.TraceConfig()
     async def on_headers_sent(_session, context, _params):
@@ -327,10 +332,17 @@ async def perform_case(args):
         loop.add_signal_handler(sig, owner.cancel)
     def event(phase):
         '''상태 전환 시각을 즉시 파일에 기록합니다.'''
+        nonlocal phase_started
+        current = time.monotonic()
+        previous = (f" prev_phase={state['phase']} prev_elapsed={current - phase_started:.1f}s"
+                    if status['events'] else '')
         state['phase'] = phase
-        status['events'].append(dict(phase=phase, at_utc=now()))
+        phase_started = current
+        status['events'].append(dict(phase=phase, at_utc=now(),
+                                     case_elapsed_seconds=round(current - case_started, 3)))
         lg.write_json(directory / 'status.json', status)
-        print(f'{case.name}: {phase}', flush=True)
+        print(f'[{lg.log_timestamp()}] {case_label}: {phase} '
+              f'case_elapsed={current - case_started:.1f}s{previous}', flush=True)
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0), headers=headers,
                                     timeout=aiohttp.ClientTimeout(total=cfg.request_timeout),
                                     trace_configs=[trace]) as session:
@@ -378,7 +390,9 @@ async def perform_case(args):
                 # 이 스냅샷과 측정 완료 후 스냅샷의 counter 차분으로 warmup을 제외할 수 있습니다.
                 (directory / 'metrics_before.prom').write_text(await metrics(session, cfg))
                 event('measurement_setup_and_run')
-                result = await lg.run_case(session, cfg, case, pool, directory)
+                result = await lg.run_case(
+                    session, cfg, case, pool, directory,
+                    progress_interval=data.get('progress_interval_seconds', 10))
                 status['measurement_started_at_utc'] = result['measurement_started_at_utc']
                 status['measurement_finished_at_utc'] = result['measurement_finished_at_utc']
                 event('after_measurement_idle')
@@ -394,7 +408,8 @@ async def perform_case(args):
                 status.update(status='interrupted', error='worker cancelled')
             except Exception as exc:
                 status.update(status='failed', error=f"{state['phase']}: {type(exc).__name__}: {exc}")
-                print(status['error'], file=sys.stderr, flush=True)
+                print(f"[{lg.log_timestamp()}] {case_label}: {status['error']}",
+                      file=sys.stderr, flush=True)
             finally:
                 state['stop'] = True
                 if sampler:
@@ -414,10 +429,13 @@ async def perform_case(args):
                                 row = json.loads(line)
                                 if a <= row['at_utc'] <= b:
                                     out.write(line + '\n')
-                status.update(finished_at_utc=now(), metrics_error_count=state['metrics_errors'])
+                status.update(finished_at_utc=now(), metrics_error_count=state['metrics_errors'],
+                              elapsed_seconds=round(time.monotonic() - case_started, 3))
                 lg.write_json(directory / 'status.json', status)
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     loop.remove_signal_handler(sig)
+                print(f"[{lg.log_timestamp()}] {case_label}: END status={status['status']} "
+                      f"case_elapsed={status['elapsed_seconds']:.1f}s", flush=True)
     return 0 if status['status'] == 'ok' else 130 if status['status'] == 'interrupted' else 1
 
 

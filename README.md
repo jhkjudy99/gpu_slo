@@ -66,6 +66,41 @@ GPU 온도·클럭, OS page cache, 공유 GPU 사용자의 영향까지 초기�
 `NUM_WARMUPS`와 기존 `COOLDOWN_SECONDS`는 이 실행기에서 사용하지 않습니다.
 독립된 `WARMUP_*`, `CASE_COOLDOWN_SECONDS` 설정을 사용하세요.
 
+## Timestamp와 진행률 로그
+
+`run_one_exp.sh`와 `run_whole_exp.sh` 모두 콘솔에 KST(+09:00) 시각을 표시합니다.
+케이스 worker는 `[현재 케이스/전체 케이스]`, 현재 단계, 케이스 경과 시간(`case_elapsed`),
+이전 단계의 소요 시간(`prev_elapsed`), 최종 상태(`END status=...`)를 출력합니다.
+worker 출력은 기존 케이스별 `client.log`에도 저장됩니다.
+`status.json`에는 UTC 시작/종료 시각과 케이스 경과 시간(`elapsed_seconds`)을 기록하며,
+각 단계 event에는 `case_elapsed_seconds`가 추가됩니다.
+worker의 케이스 경과 시간은 readiness 시작부터 후처리까지이며, shell의 컨테이너 생성/종료와
+케이스 간 cooldown 시간은 포함하지 않습니다.
+
+본 측정 중 요청 진행률은 기본 10초마다 출력합니다. `.env`에 다음 값을 추가하거나
+같은 이름의 shell 환경변수로 간격을 조정할 수 있습니다.
+
+```ini
+PROGRESS_INTERVAL_SECONDS=10
+```
+
+`0`이면 주기 출력만 끄며 시작·주입 완료·종료 로그는 계속 표시합니다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `launched` | 생성한 client task 수 / 전체 요청 수. 동시성 제한 때문에 실제 HTTP 전송 수와 다를 수 있음 |
+| `finished` | 결과가 기록된 요청 수 / 전체 요청 수 및 완료율. 성공과 실패를 모두 포함 |
+| `ok`, `failed` | 성공 수와 실패 수. 중단된 요청도 실패에 포함 |
+| `client_pending` | 완료되지 않은 client task 수. 서버 running/queue 지표가 아님 |
+| `not_launched` | 아직 client task를 생성하지 않은 요청 수 |
+| `elapsed` | 본 측정 시작 후 경과 시간(초) |
+
+`injecting`은 요청 주입 중, `injection_complete`는 모든 task 생성 완료,
+`draining`은 남은 응답을 기다리는 단계입니다.
+`planned_last_arrival`은 예정된 마지막 요청 도착까지의 시간이며 전체 완료 예상 시간은 아닙니다.
+timeout/중단 시 완료율은 100% 미만으로 끝날 수 있습니다.
+실행 시작 시 소스를 `runs/<RUN_ID>/runtime/`에 복사하므로, 업데이트한 로그는 다음 실행부터 적용됩니다.
+
 ## 공통 warmup
 
 기본은 입력 128/512/4096 × 출력 32/256/1024, 조합당 4개로 총 36요청입니다.
@@ -93,7 +128,8 @@ GPU 온도·클럭, OS page cache, 공유 GPU 사용자의 영향까지 초기�
 
 케이스별:
 - `server.log`, `server_command.txt`, `server.cid`: 서버 로그·옵션·ID.
-- `client.log`, `status.json`: 진행 상태와 단계별 UTC 시각.
+- `client.log`: KST 시각, 단계별 경과 시간, 본 측정 요청 진행률.
+- `status.json`: 진행 상태, 단계별 UTC 시각, 케이스 경과 시간.
 - `warmup_requests.jsonl`, `warmup_summary.json`: 준비 요청과 검증 결과/hash.
 - `idle_checks.jsonl`: 단계별 running/waiting 관측값.
 - `requests.jsonl`, `benchmark.json`: 본 측정의 요청별 기록과 요약.

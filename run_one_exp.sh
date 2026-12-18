@@ -82,7 +82,7 @@ ROOT="$(python3 "$HERE/case_worker.py" plan --env-file "$ENV_PATH" --bundle "$HE
 source "$ROOT/control.env"
 mapfile -d '' SERVER_EXTRA_ARGS < "$ROOT/server_args.bin" || true
 CASE_COUNT="$(wc -l < "$ROOT/cases.tsv" | tr -d ' ')"
-echo "실험 수: $CASE_COUNT / 결과: $ROOT"
+echo "[$(TZ=KST-9 date '+%Y-%m-%d %H:%M:%S KST')] 실험 수: $CASE_COUNT / 결과: $ROOT"
 
 if [[ "$DRY_RUN" == 1 ]]; then
   echo 'DRY_RUN: Docker 실행·서버 접속 없이 plan.json과 cases.tsv만 생성했습니다.'
@@ -123,7 +123,7 @@ while IFS=$'\t' read -r index case_name; do
   CURRENT_INDEX="$index"
   CASE_DIR="$ROOT/$case_name"
   mkdir -p "$CASE_DIR/cache"
-  echo "[$((index+1))/$CASE_COUNT] $case_name: 기존 모델 서버 사용"
+  echo "[$(TZ=KST-9 date '+%Y-%m-%d %H:%M:%S KST')] [$((index+1))/$CASE_COUNT] $case_name: 기존 모델 서버 사용"
 
   set +e
   "$DOCKER_BIN" exec "$LOADGEN_CID" \
