@@ -1,14 +1,21 @@
 # 서버를 케이스별로 재생성하는 81조건 실험 실행기
 
+GPU에서 실행하는 LLM의 워크로드로 인한 SLO 위반을 CPU, 메모리, vLLM, DCGM 등의
+서버 지표로 미리 예측할 수 있는지 연구하기 위한 실험 코드입니다. 기본 81조건은
+입력 길이 × 출력 길이 × 평균 RPS × Gamma 도착 간격 CV의 각 3수준 조합입니다.
+`BURST_LEVEL`의 기본 CV는 SMOOTH=0.5, POISSON=1, BURSTY=2입니다.
+동일한 평균 RPS에서도 CV가 크면 짧은 요청 간격과 긴 공백이 더 불규칙하게 나타납니다.
+
 Linux + Bash 4.4 이상, 호스트 Python 3.10 이상, Docker/NVIDIA Container Toolkit이 필요합니다.
 호스트에 vLLM 또는 aiohttp를 설치할 필요는 없습니다. 부하발생기 이미지 안에 Python과 aiohttp가
 있어야 하며 기본값은 기존에 사용하던 `vllm/vllm-openai:v0.19.0`입니다.
 
 ## 사용
 
-압축의 네 파일을 같은 디렉터리에 둡니다.
+실행 스크립트와 Python 모듈은 같은 디렉터리에 둡니다.
 
 - `run_whole_exp.sh`: Docker 생명주기 제어. .env 에 있는 모든 실험 진행
+- `run_one_exp.sh`: 실행 중인 모델 서버에 선택한 한 조건만 전송.
 - `.env`: 사용자가 수정하는 설정. 기본 81조건 전체.
 - `case_worker.py`: 고정 warmup·준비/유휴 확인·측정·모니터링.
 - `loadgen.py`: 비동기 HTTP 요청과 결과 집계. bench CLI를 호출하지 않음.
@@ -36,7 +43,49 @@ RUN_MODE=single INPUT_CLASS=L OUTPUT_CLASS=S RATE_LEVEL=HIGH BURST_LEVEL=BURSTY 
 shell 환경변수가 설정 파일보다 우선합니다. 파일은 shell source가 아닌 literal parser로 읽습니다.
 `$VAR` 치환·명령 실행은 지원하지 않습니다. `SERVER_ARGS_JSON`은 JSON 배열이며 shell eval을 하지 않습니다.
 
-## 컨테이너 동작
+## 기존 모델 서버에 단일 조건 실행
+
+`run_one_exp.sh`는 기존 서버를 사용하는 경로입니다. 모델 로딩과 재시작을 수행하지 않으며
+선택한 한 조건의 공통 warmup, 유휴 확인, 측정과 결과 집계를 수행합니다.
+아래 명령은 이 README가 있는 디렉터리에서 실행합니다. `../../.env`는 상위 `workload/.env`입니다.
+
+```bash
+# 단일 조건 계획만 확인
+DRY_RUN=1 bash run_one_exp.sh ../../.env L S HIGH BURSTY
+
+# 기존 서버에 단일 조건 전송
+bash run_one_exp.sh ../../.env L S HIGH BURSTY
+
+# 네 위치 인자를 생략하면 shell 환경변수와 설정파일의 선택값 사용
+INPUT_CLASS=M OUTPUT_CLASS=M RATE_LEVEL=MEDIUM BURST_LEVEL=POISSON \
+  bash run_one_exp.sh ../../.env
+```
+
+네 위치 인자의 순서는 입력 길이, 출력 길이, RPS, burst 수준입니다. 위치 인자가 선택값
+환경변수와 설정파일보다 우선합니다. `RUN_MODE=single`, `REPEATS=1`을 고정하므로 설정파일에
+matrix와 여러 반복이 있어도 한 번만 실행합니다. `ALL`, 쉼표 목록과 잘못된 선택값은
+계획 생성 전에 거부합니다. 네 선택값이 어디에도 없으면 기존 single 기본값인
+`M M MEDIUM POISSON`을 사용합니다.
+
+`BASE_URL`은 기존 서버의 주소여야 하며 현재 planner는
+`http://127.0.0.1:SERVER_PORT` 또는 `http://localhost:SERVER_PORT`를 지원합니다.
+서버의 `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, `/metrics`에 접근할 수 있어야 합니다.
+단일 경로에는 로컬 `MODEL_DIR`가 필요하지 않습니다. 서버 버전, 실제 실행 옵션, GPU/병렬화,
+prefix cache 정책과 길이 제한은 외부 서버의 설정을 별도로 기록하고 일치시켜야 합니다.
+`plan.json`의 서버 설정은 입력값이며 기존 서버에 실제 적용된 옵션을 뜻하지 않습니다.
+
+실행 모드는 `plan.json`의 `execution_mode`에 `existing_server_single` 또는
+`fresh_server_per_case`로 남깁니다. 단일 경로의 `images.txt`에는 부하발생기 이미지 ID만 기록하며
+서버 로그·명령·이미지 ID는 자동 수집하지 않습니다. 해당 실행이 만든 부하발생기와 worker만
+정리하고 모델 서버는 유지합니다. `KEEP_LOADGEN` 동작도 기존과 같습니다.
+완료 counter는 시작 기준값을 `status.json`에 기록하고 이번 warmup·측정 완료 수를 더해
+확인합니다. 마지막 케이스 뒤 cooldown은 생략합니다.
+
+이 경로는 cache reset이나 sleep/wake를 자동 수행하지 않습니다. 유휴 확인과 공통 warmup만으로
+이전 실험의 모든 상태가 초기화되지는 않습니다. 중단 후 서버에 처리 중인 요청이 남을 수 있으며,
+재사용 실험의 격리 절차는 아래 검토 내용을 참고해 별도로 적용합니다.
+
+## 전체 실행의 컨테이너 동작
 
 부하발생기 컨테이너는 실행 전체에서 한 번만 만들고 `docker exec`로 계속 재사용합니다.
 `KEEP_LOADGEN=1`이면 모든 조건 종료 후에도 남겨 두며 종료할 명령을 화면에 출력합니다.
@@ -154,3 +203,65 @@ Ctrl-C에서는 현재 worker와 모델 서버를 정리하고 중단합니다. 
 HTTP 모의 서버를 이용한 상태 전환·실패 처리를 검증했습니다. Docker 명령 대역을 이용해
 부하발생기 1회 생성, 서버별 생성/제거, 실패 후 정리·재시작 동작도 검증했습니다.
 실제 GPU 모델·NVIDIA runtime을 통한 end-to-end 실행은 검증 환경이 없어 수행하지 못했습니다.
+
+## 서버 재생성 비용과 케이스 간 격리 검토
+
+재시작 외에도 상태를 통제할 방법이 있습니다. 실험에서 비교할 기준은 각 케이스의
+측정 시작 상태이며, 현재 구현은 전체 실행에서 프로세스 재생성을 사용합니다.
+아래 방법은 검토 후보이며 이번 단일 실행 경로에는 자동 적용하지 않았습니다.
+
+| 방법 | 통제하는 상태 | 남는 상태와 비용 |
+|---|---|---|
+| 서버 유지, 요청 drain, prefix caching 비활성화, 유휴 확인 | 잔여 요청과 prefix 재사용 | 프로세스 메모리, 컴파일 경로, GPU 온도 등의 순서 효과를 별도 검증 |
+| 유휴 후 prefix cache reset | prefix cache 재사용 | 일반 allocator와 프로세스 상태는 유지 |
+| sleep level 1 후 wake | KV cache 폐기, GPU 메모리 해제와 재할당 | 가중치의 CPU 보관과 복원 비용, 호스트 메모리 필요 |
+| 프로세스 재생성, 사전 준비한 컴파일 cache 재사용 | 요청 상태와 프로세스 메모리 재생성 | 모델 로딩은 반복하며 compile cache 조건의 일관성 필요 |
+| 현재처럼 프로세스와 컴파일 cache 모두 새로 생성 | 프로세스와 cache를 케이스별 격리 | 매 케이스 모델 로딩과 컴파일 비용 |
+
+vLLM은 요청이 끝나고 참조가 없어지면 해당 KV block을 free queue에 반환합니다.
+prefix caching을 사용하면 반환된 block의 내용이 재사용 후보로 남을 수 있습니다.
+또한 GPU cache는 사전 할당하므로 `nvidia-smi` 메모리가 높게 유지되는 것만으로
+이전 요청의 KV가 계속 점유 중이라고 판단할 수 없습니다.
+[v0.19.0 KV block 관리](https://docs.vllm.ai/en/v0.19.0/design/prefix_caching/)와
+[GPU cache 사전 할당](https://docs.vllm.ai/en/v0.19.0/configuration/optimization/)을 참고하세요.
+논리적 KV 점유, running/waiting, GPU 메모리 기준 상태를 함께 확인하는 것이 적절합니다.
+
+`POST /reset_prefix_cache`는 prefix cache 초기화 API입니다. v0.19.0 구현은 API 서버에서
+실제 초기화 성공 여부를 확인하지 않고 HTTP 200을 반환하므로 응답 코드만으로 격리 성공을
+판정할 수 없습니다. 해당 개발 API는 `VLLM_SERVER_DEV_MODE=1` 설정을 확인해야 합니다.
+[v0.19.0 reset API 구현](https://docs.vllm.ai/en/v0.19.0/api/vllm/entrypoints/serve/cache/api_router/)과
+[개발 API 환경변수](https://docs.vllm.ai/en/v0.19.0/configuration/env_vars/)에 근거합니다.
+
+v0.19.0 sleep level 1은 가중치를 CPU에 보관하고 KV cache를 폐기합니다. 서버 시작 시
+`--enable-sleep-mode`와 HTTP 개발 API 설정이 필요하며 `/sleep?level=1`, `/wake_up`을 사용합니다.
+큰 모델에서는 호스트 RAM과 가중치 복원 시간도 고려해야 합니다. level 2는 가중치도 폐기하므로
+단순 왕복으로 같은 모델을 즉시 재개하는 방법으로 취급하지 않습니다.
+[v0.19.0 Sleep Mode](https://docs.vllm.ai/en/v0.19.0/features/sleep_mode/)를 참고하세요.
+이 기능은 실험 전용 접근 환경에서 모델·GPU 조합에 대한 동작 확인이 필요합니다.
+
+서버를 계속 재생성하면서 컴파일 cache만 재사용하는 절충안도 있습니다. vLLM의 Docker 문서는
+지속 볼륨으로 컴파일 산출물을 재사용하는 방법을 설명합니다.
+[컴파일 cache 유지](https://docs.vllm.ai/en/latest/deployment/docker/#persist-the-compile-cache-across-containers)를 참고하세요.
+현재 코드는 매번 별도 `cache/`를 사용하므로 이 이점이 없습니다. 변경한다면 같은 이미지,
+모델과 서버 설정으로 사전에 cache를 준비하고 첫 케이스의 cache 생성 비용이 비교에 섞이지
+않도록 해야 합니다. 실제 시간 절감 폭은 서버 로그의 로딩·컴파일 구간으로 측정해야 합니다.
+
+이 연구에는 먼저 서버를 유지한 상태에서 공통 warmup과 유휴/기준 상태 확인으로 충분한지
+작은 비교 실험을 수행하는 방향을 권합니다. 가벼운 A 조건과 무거운 B 조건을 정해 A 단독,
+A→B→A, B→A와 재시작 기준을 여러 seed·순서로 반복하고, 사전에 정한 허용 범위로
+A의 TTFT, E2E, SLO 위반율과 시작 상태를 비교합니다. 신뢰구간과 실행 시간도 함께 비교해
+순서 효과가 남으면 재생성이나 sleep/wake를 검토합니다. 유휴 시간 하나만으로 독립성을
+보장하지 않으며, 프로세스 재시작도 온도·클럭과 호스트 상태까지 초기화하지는 않습니다.
+
+SLO 임계값과 예측 시간 범위는 별도로 정의해야 합니다. CPU/메모리와 DCGM의 지속 수집은
+외부 모니터링과 연결해야 하며, 현재 코드가 이들 지표를 모두 수집하거나 SLO 라벨을
+자동 생성하는 것은 아닙니다. 예측 특징은 예측 시점 이전 자료로 구성하고 실행/시간 구간을
+기준으로 평가 데이터를 나누어 결과 유출을 점검합니다.
+
+단일 경로의 회귀 검사는 실제 Docker/GPU 없이 실행할 수 있습니다.
+
+```bash
+bash -n run_one_exp.sh
+bash -n run_whole_exp.sh
+python3 -m unittest discover -s tests -v
+```

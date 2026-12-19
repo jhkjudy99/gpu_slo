@@ -41,11 +41,16 @@ def int_list(name, default):
 def plan(args):
     '''호스트 표준 라이브러리만으로 설정을 읽고 전체 케이스와 공통 warmup을 고정합니다.'''
     lg.load_dotenv(Path(args.env_file), required=True)
+    if args.single_case:
+        os.environ['RUN_MODE'] = 'single'
+        os.environ['REPEATS'] = '1'
     os.environ.setdefault('RUN_MODE', 'matrix')
     os.environ.setdefault('MODEL', 'openai/gpt-oss-120b')
     os.environ.setdefault('BASE_URL', 'http://127.0.0.1:9000')
     os.environ.setdefault('RESULT_DIR', str(Path(args.here) / 'runs'))
     cfg = lg.Config.from_env()
+    if args.single_case and len(cfg.cases) != 1:
+        raise ValueError('Single-case execution requires exactly one case')
     # warmup은 아래 독립 설정으로만 수행합니다. 케이스별 NUM_WARMUPS와 cooldown은 사용하지 않습니다.
     cfg.num_warmups = 0
     cfg.cooldown = 0
@@ -92,7 +97,7 @@ def plan(args):
                 '--pipeline-parallel-size', '--gpu-memory-utilization', '--max-model-len'}
     if any(x.split('=')[0] in reserved for x in extra):
         raise ValueError('SERVER_ARGS_JSON overrides a managed option; use the dedicated env setting')
-    if not cfg.dry_run and not Path(model_dir).is_dir():
+    if not args.single_case and not cfg.dry_run and not Path(model_dir).is_dir():
         raise ValueError(f'MODEL_DIR is not a directory: {model_dir}')
     rid = os.getenv('RUN_ID') or datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S') + f'-{os.getpid()}'
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,70}', rid):
@@ -107,6 +112,7 @@ def plan(args):
     config = asdict(cfg)
     config['result_root'] = str(root)
     data = dict(run_id=rid, config=config, server=controls, server_extra_args=extra, warmup=warm,
+                execution_mode='existing_server_single' if args.single_case else 'fresh_server_per_case',
                 ready_timeout=lg.number('READY_TIMEOUT_SECONDS', 1800),
                 idle_timeout=lg.number('IDLE_TIMEOUT_SECONDS', 300),
                 idle_stable_seconds=lg.number('IDLE_STABLE_SECONDS', 3),
@@ -298,7 +304,7 @@ async def run_warmup(session, cfg, plan_data, workload, directory):
 
 
 async def perform_case(args):
-    '''하나의 새 모델 서버에서 공통 warmup·서버 유휴 검증·본 측정·후처리를 수행합니다.'''
+    '''선택한 서버에서 공통 warmup·서버 유휴 검증·본 측정·후처리를 수행합니다.'''
     import aiohttp
     root = Path(args.root)
     data = json.loads((root / 'plan.json').read_text())
@@ -367,6 +373,12 @@ async def perform_case(args):
                 lg.write_json(directory / 'server-info.json', server_info)
                 event('initial_idle')
                 await wait_idle(session, cfg, data, idle_log, state['phase'])
+                baseline_successes = success_counter(await metrics(session, cfg))
+                if baseline_successes is None:
+                    # 첫 성공 전에는 label이 있는 counter 표본이 아직 없을 수 있습니다.
+                    # warmup 이후에는 wait_idle이 실제 counter와 증가분을 반드시 확인합니다.
+                    baseline_successes = 0
+                status['request_success_baseline'] = baseline_successes
                 workload = common_warmup(data, pool)
                 common = dict(workload=workload, workload_sha256=digest(workload),
                               token_pool_sha256=digest(pool), spec_sha256=data['warmup_spec_sha256'])
@@ -383,10 +395,11 @@ async def perform_case(args):
                 event('common_warmup')
                 await run_warmup(session, cfg, data, workload, directory)
                 event('after_warmup_idle')
-                await wait_idle(session, cfg, data, idle_log, state['phase'], min_successes=len(workload))
+                warmup_target = baseline_successes + len(workload)
+                await wait_idle(session, cfg, data, idle_log, state['phase'], min_successes=warmup_target)
                 event('baseline_settle')
                 await asyncio.sleep(data['baseline_settle_seconds'])
-                await wait_idle(session, cfg, data, idle_log, state['phase'], min_successes=len(workload))
+                await wait_idle(session, cfg, data, idle_log, state['phase'], min_successes=warmup_target)
                 # 이 스냅샷과 측정 완료 후 스냅샷의 counter 차분으로 warmup을 제외할 수 있습니다.
                 (directory / 'metrics_before.prom').write_text(await metrics(session, cfg))
                 event('measurement_setup_and_run')
@@ -397,7 +410,7 @@ async def perform_case(args):
                 status['measurement_finished_at_utc'] = result['measurement_finished_at_utc']
                 event('after_measurement_idle')
                 await wait_idle(session, cfg, data, idle_log, state['phase'],
-                                min_successes=len(workload) + result['completed'])
+                                min_successes=warmup_target + result['completed'])
                 (directory / 'metrics_after.prom').write_text(await metrics(session, cfg))
                 if result['status'] != 'ok':
                     raise RuntimeError(f"Measurement status={result['status']}: {result['errors_sample']}")
@@ -496,6 +509,8 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
     p = commands.add_parser('plan')
+    p.add_argument('--single-case', action='store_true',
+                   help='Use an existing server and plan exactly one condition with one repeat')
     p.add_argument('--env-file', required=True)
     p.add_argument('--root', default='')
     p.add_argument('--bundle', required=True)

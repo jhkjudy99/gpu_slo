@@ -1,60 +1,40 @@
 #!/usr/bin/env bash
-# 사용: bash run_experiments.sh [experiments.env]
-# 부하발생기 컨테이너 하나를 재사용하고 모델 서버만 케이스마다 새로 생성합니다.
+# 기존 모델 서버에 선택한 한 조건만 전송합니다.
+# 사용: bash run_one_exp.sh [설정파일] [INPUT_CLASS OUTPUT_CLASS RATE_LEVEL BURST_LEVEL]
 set -Eeuo pipefail
 umask 077
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  echo '사용: bash run_one_exp.sh [설정파일] [INPUT_CLASS OUTPUT_CLASS RATE_LEVEL BURST_LEVEL]'
+  echo '예: bash run_one_exp.sh .env L S HIGH BURSTY'
+  echo '선택값을 생략하면 환경변수/설정파일을 사용합니다. ALL과 복수 선택은 허용하지 않습니다.'
+  echo 'RUN_MODE=single, REPEATS=1을 적용합니다. 기존 모델 서버는 시작·종료하지 않습니다.'
+  exit 0
+fi
+if [[ $# != 0 && $# != 1 && $# != 5 ]]; then
+  echo '설정파일만 지정하거나, 설정파일 뒤에 네 선택값을 모두 지정하세요. --help 참고.' >&2
+  exit 2
+fi
 ENV_PATH="${1:-${ENV_FILE:-$HERE/.env}}"
+if [[ $# == 5 ]]; then
+  export INPUT_CLASS="$2" OUTPUT_CLASS="$3" RATE_LEVEL="$4" BURST_LEVEL="$5"
+fi
 ROOT=""
-SERVER_CID="" # 공란인 경우, 기존 모델 서버 미종료
-SERVER_RUN_PID="" # 공란인 경우, 기존 모델 서버 미종료
-WATCHDOG_PID=""
 LOADGEN_CID=""
 CURRENT_INDEX=""
-CASE_DIR=""
 KEEP_LOADGEN="${KEEP_LOADGEN:-1}"
-STOP_TIMEOUT_SECONDS="${STOP_TIMEOUT_SECONDS:-30}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 
-# 이 스크립트가 만든 서버만 정리합니다. 다른 사용자의 컨테이너를 자동 종료하지 않습니다.
-stop_case_server() {
-  if [[ -n "$WATCHDOG_PID" ]]; then
-    kill "$WATCHDOG_PID" 2>/dev/null || true
-    wait "$WATCHDOG_PID" 2>/dev/null || true
-    WATCHDOG_PID=""
-  fi
-  if [[ -n "$LOADGEN_CID" && -n "$CURRENT_INDEX" ]]; then
-    "$DOCKER_BIN" exec "$LOADGEN_CID" python3 /work/runtime/case_worker.py cancel \
-      --root /work --index "$CURRENT_INDEX" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "$SERVER_CID" ]]; then
-    "$DOCKER_BIN" stop --time "$STOP_TIMEOUT_SECONDS" "$SERVER_CID" >/dev/null 2>&1 || true
-    # --rm 삭제 완료를 기다려 이전 모델 프로세스와 다음 모델이 겹치지 않게 합니다.
-    for ((attempt=0; attempt<100; attempt++)); do
-      if ! "$DOCKER_BIN" inspect "$SERVER_CID" >/dev/null 2>&1; then break; fi
-      sleep 0.1
-    done
-    if [[ "$("$DOCKER_BIN" inspect --format '{{.State.Running}}' "$SERVER_CID" 2>/dev/null || true)" == true ]]; then
-      echo "모델 서버 종료 확인 실패: $SERVER_CID. 다음 케이스를 시작하지 않습니다." >&2
-      return 1
-    fi
-    "$DOCKER_BIN" info >/dev/null || { echo 'Docker 상태를 확인할 수 없어 정리를 확정하지 못했습니다.' >&2; return 1; }
-  fi
-  if [[ -n "$SERVER_RUN_PID" ]]; then
-    wait "$SERVER_RUN_PID" 2>/dev/null || true
-  fi
-  SERVER_CID=""
-  SERVER_RUN_PID=""
-  CURRENT_INDEX=""
-}
-
-# 오류·Ctrl-C에도 모델 서버를 정리하고, 설정에 따라 부하발생기는 유지합니다.
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
   set +e
-  stop_case_server || echo '서버 정리 실패: 컨테이너 상태를 직접 확인하세요.' >&2
   if [[ -n "$LOADGEN_CID" ]]; then
+    if [[ -n "$CURRENT_INDEX" ]]; then
+      "$DOCKER_BIN" exec "$LOADGEN_CID" python3 /work/runtime/case_worker.py cancel \
+        --root /work --index "$CURRENT_INDEX" >/dev/null 2>&1 || true
+    fi
     if [[ "$KEEP_LOADGEN" == 0 ]]; then
       "$DOCKER_BIN" rm -f "$LOADGEN_CID" >/dev/null 2>&1 || true
     else
@@ -73,74 +53,42 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 command -v python3 >/dev/null || { echo '호스트에 Python 3.10+이 필요합니다.' >&2; exit 2; }
-[[ -f "$HERE/loadgen.py" && -f "$HERE/case_worker.py" ]] || {
-  echo '압축의 run_experiments.sh, case_worker.py, loadgen.py를 같은 폴더에 두세요.' >&2; exit 2;
-}
-# 외부 .env를 shell source로 실행하지 않습니다. literal parser가 설정값을 검증합니다.
-ROOT="$(python3 "$HERE/case_worker.py" plan --env-file "$ENV_PATH" --bundle "$HERE" --here "$HERE")"
-# 아래 파일은 검증한 값만 shlex.quote로 기록한 내부 제어 파일입니다.
+# 설정 파일은 literal parser로 읽습니다. 단일 조건 검증은 계획 파일 생성 전에 수행합니다.
+ROOT="$(python3 "$HERE/case_worker.py" plan --single-case \
+  --env-file "$ENV_PATH" --bundle "$HERE" --here "$HERE")"
 source "$ROOT/control.env"
-mapfile -d '' SERVER_EXTRA_ARGS < "$ROOT/server_args.bin" || true
 CASE_COUNT="$(wc -l < "$ROOT/cases.tsv" | tr -d ' ')"
-echo "[$(TZ=KST-9 date '+%Y-%m-%d %H:%M:%S KST')] 실험 수: $CASE_COUNT / 결과: $ROOT"
+[[ "$CASE_COUNT" == 1 ]] || { echo '정확히 한 케이스가 필요합니다.' >&2; exit 2; }
+IFS=$'\t' read -r CURRENT_INDEX case_name < "$ROOT/cases.tsv"
+echo "[$(TZ=KST-9 date '+%Y-%m-%d %H:%M:%S KST')] 실험 수: 1 / 조건: $case_name / 결과: $ROOT"
 
 if [[ "$DRY_RUN" == 1 ]]; then
-  echo 'DRY_RUN: Docker 실행·서버 접속 없이 plan.json과 cases.tsv만 생성했습니다.'
-  echo '각 케이스: 새 서버 → 준비 확인 → 공통 warmup → 유휴 확인 → 측정 → 유휴 확인 → 서버 종료'
+  echo 'DRY_RUN: Docker 실행·서버 접속 없이 단일 조건 계획을 생성했습니다.'
   exit 0
 fi
 command -v "$DOCKER_BIN" >/dev/null || { echo 'Docker CLI가 필요합니다.' >&2; exit 2; }
 "$DOCKER_BIN" info >/dev/null
-#if [[ -n "$EXISTING_SERVER_CONTAINER" ]] && \
-#   [[ "$("$DOCKER_BIN" inspect --format '{{.State.Running}}' "$EXISTING_SERVER_CONTAINER" 2>/dev/null || true)" == true ]]; then
-#  echo "기존 서버 $EXISTING_SERVER_CONTAINER 가 실행 중입니다." >&2
-#  echo 'GPU/포트 충돌을 피하도록 기존 서버를 직접 중지한 뒤 실행하세요. 자동으로 종료하지 않습니다.' >&2
-#  exit 2
-#fi
-
-# 모든 케이스에서 같은 이미지 ID를 사용합니다. 실행 도중 tag가 바뀌어도 영향을 받지 않습니다.
-for image in "$SERVER_IMAGE" "$LOADGEN_IMAGE"; do
-  "$DOCKER_BIN" image inspect "$image" >/dev/null 2>&1 || "$DOCKER_BIN" pull "$image"
-done
-SERVER_IMAGE_ID="$("$DOCKER_BIN" image inspect --format '{{.Id}}' "$SERVER_IMAGE")"
+# 모델 서버는 외부에서 실행합니다. 부하발생기에 필요한 이미지만 확인합니다.
+"$DOCKER_BIN" image inspect "$LOADGEN_IMAGE" >/dev/null 2>&1 || "$DOCKER_BIN" pull "$LOADGEN_IMAGE"
 LOADGEN_IMAGE_ID="$("$DOCKER_BIN" image inspect --format '{{.Id}}' "$LOADGEN_IMAGE")"
-printf 'server_image_id=%s\nloadgen_image_id=%s\n' "$SERVER_IMAGE_ID" "$LOADGEN_IMAGE_ID" > "$ROOT/images.txt"
-
-# 부하발생기 컨테이너는 딱 한 번 시작하며 GPU나 Docker socket을 전달하지 않습니다.
+printf 'loadgen_image_id=%s\n' "$LOADGEN_IMAGE_ID" > "$ROOT/images.txt"
 LOADGEN_CID="$("$DOCKER_BIN" run -d --name "$RUN_ID-loadgen" --network host \
   --env-file "$ROOT/client.env" -v "$ROOT:/work" --entrypoint python3 \
   "$LOADGEN_IMAGE_ID" -c 'import time; time.sleep(315360000)')"
 printf '%s\n' "$LOADGEN_CID" > "$ROOT/loadgen_container_id.txt"
 "$DOCKER_BIN" exec "$LOADGEN_CID" python3 -c 'import aiohttp; print("aiohttp", aiohttp.__version__)'
 
-if [[ "$GPU_DEVICES" == all ]]; then
-  GPU_REQUEST=all
-else
-  GPU_REQUEST="\"device=$GPU_DEVICES\""
+CASE_DIR="$ROOT/$case_name"
+mkdir -p "$CASE_DIR"
+echo "[$(TZ=KST-9 date '+%Y-%m-%d %H:%M:%S KST')] [1/1] $case_name: 기존 모델 서버 사용"
+set +e
+"$DOCKER_BIN" exec "$LOADGEN_CID" python3 /work/runtime/case_worker.py case \
+  --root /work --index "$CURRENT_INDEX" 2>&1 | tee "$CASE_DIR/client.log"
+pipeline_status=("${PIPESTATUS[@]}")
+set -e
+rc="${pipeline_status[0]}"
+if [[ "$rc" == 0 && "${pipeline_status[1]}" != 0 ]]; then rc="${pipeline_status[1]}"; fi
+if [[ "$rc" != 0 ]]; then
+  echo "케이스 실패: $case_name (exit=$rc)" >&2
 fi
-FAILURES=0
-while IFS=$'\t' read -r index case_name; do
-  CURRENT_INDEX="$index"
-  CASE_DIR="$ROOT/$case_name"
-  mkdir -p "$CASE_DIR/cache"
-  echo "[$(TZ=KST-9 date '+%Y-%m-%d %H:%M:%S KST')] [$((index+1))/$CASE_COUNT] $case_name: 기존 모델 서버 사용"
-
-  set +e
-  "$DOCKER_BIN" exec "$LOADGEN_CID" \
-    python3 /work/runtime/case_worker.py case \
-    --root /work --index "$index" \
-    2>&1 | tee "$CASE_DIR/client.log"
-
-  rc=${PIPESTATUS[0]}
-  set -e
-  # raw Prometheus 및 worker가 기록한 UTC 측정 경계로 모니터링 결과를 연결할 수 있습니다.
-  if ! stop_case_server; then exit 2; fi
-  python3 "$HERE/case_worker.py" summary --root "$ROOT"
-  if [[ "$rc" != 0 ]]; then
-    FAILURES=$((FAILURES+1))
-    echo "케이스 실패: $case_name (exit=$rc)" >&2
-    if [[ "$rc" == 130 || "$CONTINUE_ON_ERROR" == 0 ]]; then exit "$rc"; fi
-  fi
-  if [[ "$CASE_COOLDOWN_SECONDS" != 0 ]]; then sleep "$CASE_COOLDOWN_SECONDS"; fi
-done < "$ROOT/cases.tsv"
-[[ "$FAILURES" == 0 ]]
+exit "$rc"
