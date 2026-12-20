@@ -196,7 +196,7 @@ PY_STATUS
         --format=csv > "$CASE_DIR/gpu_after.csv" 2>&1 || true
     fi
   fi
-  # raw Prometheus 및 worker가 기록한 UTC 측정 경계로 모니터링 결과를 연결할 수 있습니다.
+  # summary.csv의 UTC 측정 경계로 외부 Prometheus 시계열을 연결합니다.
   if ! stop_case_server; then exit 2; fi
   python3 "$HERE/case_worker.py" summary --root "$ROOT"
   if [[ "$rc" != 0 ]]; then

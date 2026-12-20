@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-'''run_experiments.sh의 설정 검증·공통 warmup·유휴 확인·측정·지표 수집 helper입니다.'''
+'''실험 설정 검증·공통 warmup·유휴 확인·측정 구간 기록을 담당합니다.'''
 from __future__ import annotations
 import argparse
 import asyncio
 import csv
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -15,6 +15,7 @@ import re
 import shutil
 import signal
 import sys
+import tempfile
 import time
 import uuid
 import loadgen as lg
@@ -118,7 +119,6 @@ def plan(args):
                 idle_stable_seconds=lg.number('IDLE_STABLE_SECONDS', 3),
                 idle_poll_seconds=lg.number('IDLE_POLL_SECONDS', 1),
                 baseline_settle_seconds=lg.number('BASELINE_SETTLE_SECONDS', 2, allow_zero=True),
-                metrics_poll_seconds=lg.number('METRICS_POLL_SECONDS', 1),
                 progress_interval_seconds=lg.number('PROGRESS_INTERVAL_SECONDS', 10, allow_zero=True),
                 created_at_utc=now())
     # 캐시 재사용은 서버 시작 옵션에서 비활성화합니다. request salt는 추가 격리 수단입니다.
@@ -142,6 +142,7 @@ def plan(args):
         p = root / file
         p.write_text(contents)
         p.chmod(0o600)
+    summary(argparse.Namespace(root=root))
     print(root)
 
 
@@ -321,7 +322,7 @@ async def perform_case(args):
     case_label = f'[{args.index + 1}/{len(cfg.cases)}] {case.name}'
     status = dict(case=case.name, index=args.index, status='preparing', events=[],
                   started_at_utc=now(), warmup_spec_sha256=data['warmup_spec_sha256'])
-    state = {'phase': 'readiness', 'stop': False, 'metrics_errors': 0}
+    state = {'phase': 'readiness', 'cancel_requested': False}
     trace = aiohttp.TraceConfig()
     async def on_headers_sent(_session, context, _params):
         '''실제 client header 전송 시각을 기존 요청 기록에 연결합니다.'''
@@ -330,12 +331,22 @@ async def perform_case(args):
             ctx['row']['headers_sent_offset_s'] = time.perf_counter() - ctx['origin']
     trace.on_request_headers_sent.append(on_headers_sent)
     headers = {'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']} if os.getenv('OPENAI_API_KEY') else {}
-    sampler = None
     result = None
     loop = asyncio.get_running_loop()
     owner = asyncio.current_task()
+    def request_cancel():
+        # 반복 신호가 요청 정리와 측정 종료 기록을 다시 취소하지 않게 합니다.
+        if not state['cancel_requested']:
+            state['cancel_requested'] = True
+            owner.cancel()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, owner.cancel)
+        loop.add_signal_handler(sig, request_cancel)
+    def record_measurement(values):
+        '''loadgen이 알려 준 실제 측정 경계를 즉시 보존합니다.'''
+        status.update(values)
+        status['status'] = 'running'
+        lg.write_json(directory / 'status.json', status)
+        summary(args)
     def event(phase):
         '''상태 전환 시각을 즉시 파일에 기록합니다.'''
         nonlocal phase_started
@@ -352,25 +363,14 @@ async def perform_case(args):
     async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0), headers=headers,
                                     timeout=aiohttp.ClientTimeout(total=cfg.request_timeout),
                                     trace_configs=[trace]) as session:
-        async def collect():
-            '''warmup·유휴·측정 단계별 원본 Prometheus 시계열을 저장합니다.'''
-            with (directory / 'metrics_all.jsonl').open('w') as sink:
-                while not state['stop']:
-                    try:
-                        text = await metrics(session, cfg)
-                        sample = dict(at_utc=now(), phase=state['phase'], text=text)
-                    except Exception as exc:
-                        state['metrics_errors'] += 1
-                        sample = dict(at_utc=now(), phase=state['phase'], error=str(exc))
-                    sink.write(json.dumps(sample) + '\n')
-                    sink.flush()
-                    await asyncio.sleep(data['metrics_poll_seconds'])
         with (directory / 'idle_checks.jsonl').open('w') as idle_log:
             try:
                 event('readiness')
+                summary(args)
                 await wait_ready(session, cfg, data)
                 pool, server_info = await lg.prepare_server(session, cfg)
-                lg.write_json(directory / 'server-info.json', server_info)
+                if not (root / 'server-info.json').exists():
+                    lg.write_json(root / 'server-info.json', server_info)
                 event('initial_idle')
                 await wait_idle(session, cfg, data, idle_log, state['phase'])
                 baseline_successes = success_counter(await metrics(session, cfg))
@@ -391,7 +391,6 @@ async def perform_case(args):
                 else:
                     lg.write_json(common_path, common)
                 status['warmup_workload_sha256'] = common['workload_sha256']
-                sampler = asyncio.create_task(collect())
                 event('common_warmup')
                 await run_warmup(session, cfg, data, workload, directory)
                 event('after_warmup_idle')
@@ -405,17 +404,16 @@ async def perform_case(args):
                 event('measurement_setup_and_run')
                 result = await lg.run_case(
                     session, cfg, case, pool, directory,
-                    progress_interval=data.get('progress_interval_seconds', 10))
-                status['measurement_started_at_utc'] = result['measurement_started_at_utc']
-                status['measurement_finished_at_utc'] = result['measurement_finished_at_utc']
+                    progress_interval=data.get('progress_interval_seconds', 10),
+                    on_measurement=record_measurement)
+                status.update({k: v for k, v in result.items() if k.startswith('measurement_')})
+                status['measurement_status'] = result['status']
                 event('after_measurement_idle')
                 await wait_idle(session, cfg, data, idle_log, state['phase'],
                                 min_successes=warmup_target + result['completed'])
                 (directory / 'metrics_after.prom').write_text(await metrics(session, cfg))
                 if result['status'] != 'ok':
                     raise RuntimeError(f"Measurement status={result['status']}: {result['errors_sample']}")
-                if state['metrics_errors']:
-                    raise RuntimeError(f"Monitoring failed {state['metrics_errors']} times")
                 status['status'] = 'ok'
             except asyncio.CancelledError:
                 status.update(status='interrupted', error='worker cancelled')
@@ -424,27 +422,18 @@ async def perform_case(args):
                 print(f"[{lg.log_timestamp()}] {case_label}: {status['error']}",
                       file=sys.stderr, flush=True)
             finally:
-                state['stop'] = True
-                if sampler:
-                    sampler.cancel()
-                    await asyncio.gather(sampler, return_exceptions=True)
-                # 본 측정 시각만 포함하는 시계열 파일을 별도로 만듭니다.
                 benchmark = directory / 'benchmark.json'
                 if benchmark.exists():
                     result = json.loads(benchmark.read_text())
-                    for key in ('measurement_started_at_utc', 'measurement_finished_at_utc'):
-                        if key in result:
-                            status[key] = result[key]
-                    a, b = result.get('measurement_started_at_utc'), result.get('measurement_finished_at_utc')
-                    if a and b and (directory / 'metrics_all.jsonl').exists():
-                        with (directory / 'metrics_measurement.jsonl').open('w') as out:
-                            for line in (directory / 'metrics_all.jsonl').read_text().splitlines():
-                                row = json.loads(line)
-                                if a <= row['at_utc'] <= b:
-                                    out.write(line + '\n')
-                status.update(finished_at_utc=now(), metrics_error_count=state['metrics_errors'],
+                    status.update({k: v for k, v in result.items() if k.startswith('measurement_')})
+                    status['measurement_status'] = result['status']
+                if status.get('measurement_status') == 'running':
+                    status['measurement_status'] = status['status']
+                    status.setdefault('measurement_finished_at_utc', now())
+                status.update(finished_at_utc=now(),
                               elapsed_seconds=round(time.monotonic() - case_started, 3))
                 lg.write_json(directory / 'status.json', status)
+                summary(args)
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     loop.remove_signal_handler(sig)
                 print(f"[{lg.log_timestamp()}] {case_label}: END status={status['status']} "
@@ -477,31 +466,67 @@ def cancel_case(args):
             os.kill(pid, signal.SIGKILL)
 
 
+def measurement_columns(values):
+    '''정밀 UTC 경계와 함께 CLI용 KST 시각·측정 소요시간을 만듭니다.'''
+    start = values.get('measurement_started_at_utc')
+    end = values.get('measurement_finished_at_utc')
+    first = datetime.fromisoformat(start) if start else None
+    last = datetime.fromisoformat(end) if end else None
+    kst = timezone(timedelta(hours=9))
+    # 14자리 시각을 직접 써도 warmup/후처리 표본이 섞이지 않도록 안쪽으로 반올림합니다.
+    lo = first.replace(microsecond=0) + timedelta(seconds=bool(first.microsecond)) if first else None
+    hi = last.replace(microsecond=0) if last else None
+    duration = values.get('measurement_duration_seconds')
+    if duration is None and first and last:
+        duration = round((last - first).total_seconds(), 6)
+    if lo and hi and lo > hi:
+        lo = hi = None  # 1초보다 짧은 구간은 정밀 UTC 경계를 사용합니다.
+    return dict(measurement_start=lo.astimezone(kst).strftime('%Y%m%d%H%M%S') if lo else '',
+                measurement_end=hi.astimezone(kst).strftime('%Y%m%d%H%M%S') if hi else '',
+                measurement_duration_seconds=duration if duration is not None else '')
+
+
 def summary(args):
-    '''완료·실패한 케이스의 요약을 합쳐 호스트의 summary.csv를 갱신합니다.'''
+    '''계획·진행·완료·실패 시도를 한 CSV로 모아 원자적으로 교체합니다.'''
     root = Path(args.root)
     data = json.loads((root / 'plan.json').read_text())
-    fields = ['case', 'status', 'input_tokens', 'output_tokens', 'offered_rps', 'target_cv',
+    fields = ['case', 'attempt', 'case_dir', 'execution_mode', 'status', 'measurement_status',
+              'measurement_start', 'measurement_end', 'measurement_duration_seconds',
+              'input_tokens', 'output_tokens', 'offered_rps', 'target_cv',
               'completed', 'failed', 'not_started', 'length_mismatch_count',
               'mean_ttft_ms', 'p99_ttft_ms', 'p99_tpot_estimate_ms', 'p99_inter_chunk_ms',
               'request_throughput', 'output_throughput', 'p99_all_send_lag_ms',
               'measurement_started_at_utc', 'measurement_finished_at_utc',
               'warmup_workload_sha256', 'error']
-    with (root / 'summary.csv').open('w', newline='') as sink:
-        writer = csv.DictWriter(sink, fieldnames=fields)
-        writer.writeheader()
-        for spec in data['config']['cases']:
-            case = lg.Case(**spec)
-            directory = root / case.name
-            if not (directory / 'status.json').exists():
-                continue
-            status = json.loads((directory / 'status.json').read_text())
-            b = json.loads((directory / 'benchmark.json').read_text()) if (directory / 'benchmark.json').exists() else {}
-            row = {k: b.get(k) for k in fields}
-            row.update(case=case.name, status=status['status'], input_tokens=case.input_tokens,
-                       output_tokens=case.output_tokens, offered_rps=case.rps, target_cv=case.cv,
-                       warmup_workload_sha256=status.get('warmup_workload_sha256'), error=status.get('error', ''))
-            writer.writerow(row)
+    fd, temporary = tempfile.mkstemp(prefix='.summary.', suffix='.csv', dir=root)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='') as sink:
+            writer = csv.DictWriter(sink, fieldnames=fields)
+            writer.writeheader()
+            for spec in data['config']['cases']:
+                case = lg.Case(**spec)
+                directories = sorted((root / '_failed_attempts').glob(case.name + '-*'))
+                for directory in [*directories, root / case.name]:
+                    status_path, benchmark_path = directory / 'status.json', directory / 'benchmark.json'
+                    status = json.loads(status_path.read_text()) if status_path.exists() else {}
+                    b = json.loads(benchmark_path.read_text()) if benchmark_path.exists() else {}
+                    values = {**status, **b}
+                    row = {k: values.get(k, '') for k in fields}
+                    mode = directory / 'execution_mode.txt'
+                    row.update(case=case.name, attempt=directory.name, case_dir=str(directory.relative_to(root)),
+                               execution_mode=mode.read_text().strip() if mode.exists() else data.get('execution_mode', ''),
+                               status=status.get('status', b.get('status', 'not_started')),
+                               measurement_status=b.get('status', status.get('measurement_status', 'not_started')),
+                               input_tokens=case.input_tokens, output_tokens=case.output_tokens,
+                               offered_rps=case.rps, target_cv=case.cv,
+                               warmup_workload_sha256=status.get('warmup_workload_sha256', ''),
+                               error=status.get('error', ''), **measurement_columns(values))
+                    writer.writerow(row)
+            sink.flush()
+            os.fsync(sink.fileno())
+        os.replace(temporary, root / 'summary.csv')
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def main():

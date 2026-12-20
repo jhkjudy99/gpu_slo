@@ -16,9 +16,11 @@ Linux + Bash 4.4 이상, 호스트 Python 3.10 이상, Docker/NVIDIA Container T
 
 - `run_whole_exp.sh`: Docker 생명주기 제어. .env 에 있는 모든 실험 진행
 - `run_one_exp.sh`: 실행 중인 모델 서버에 선택한 한 조건만 전송.
+- `run_existing_exp.sh`: 기존 run을 실행 중인 서버에서 이어서 진행.
 - `.env`: 사용자가 수정하는 설정. 기본 81조건 전체.
-- `case_worker.py`: 고정 warmup·준비/유휴 확인·측정·모니터링.
+- `case_worker.py`: 고정 warmup·준비/유휴 확인·측정 구간 기록.
 - `loadgen.py`: 비동기 HTTP 요청과 결과 집계. bench CLI를 호출하지 않음.
+- `metrics_python/getting_metrics_all.py`: 단일 구간 또는 CSV의 측정 구간별 Prometheus 지표 추출.
 
 `.env`에서 먼저 모델 경로와 GPU/병렬화/서버 옵션을 실제 환경에 맞게 수정하세요.
 120B 모델을 실행할 수 있는 GPU 용량과 병렬화는 사용자가 정해야 합니다.
@@ -85,6 +87,19 @@ prefix cache 정책과 길이 제한은 외부 서버의 설정을 별도로 기
 이전 실험의 모든 상태가 초기화되지는 않습니다. 중단 후 서버에 처리 중인 요청이 남을 수 있으며,
 재사용 실험의 격리 절차는 아래 검토 내용을 참고해 별도로 적용합니다.
 
+## 기존 run 이어서 실행
+
+```bash
+# cases.tsv의 38번째 조건부터 진행. 이미 성공한 케이스는 건너뜀
+bash run_existing_exp.sh runs/20261219T134721-3356077 38
+```
+
+현재 checkout의 worker와 loadgen을 `runtime/resume-<UTC시각>-<PID>/`에 복사해 사용합니다.
+최초 `runtime/` 소스는 보존하며, 각 케이스의 `runtime_path.txt`에 적용한 소스 경로를 남깁니다.
+기존 실패 폴더는 `_failed_attempts/`로 옮기고, 이전 시도의 측정 구간도 `summary.csv`에 유지합니다.
+케이스별 `execution_mode.txt`를 CSV에 반영하므로 같은 run 안의 재생성/기존 서버 실행을 구분할 수 있습니다.
+Ctrl-C/SIGTERM에서는 현재 worker를 취소한 뒤 CSV를 갱신합니다. 모델 서버는 종료하지 않습니다.
+
 ## 전체 실행의 컨테이너 동작
 
 부하발생기 컨테이너는 실행 전체에서 한 번만 만들고 `docker exec`로 계속 재사용합니다.
@@ -148,7 +163,8 @@ PROGRESS_INTERVAL_SECONDS=10
 `draining`은 남은 응답을 기다리는 단계입니다.
 `planned_last_arrival`은 예정된 마지막 요청 도착까지의 시간이며 전체 완료 예상 시간은 아닙니다.
 timeout/중단 시 완료율은 100% 미만으로 끝날 수 있습니다.
-실행 시작 시 소스를 `runs/<RUN_ID>/runtime/`에 복사하므로, 업데이트한 로그는 다음 실행부터 적용됩니다.
+실행 시작 시 소스를 `runs/<RUN_ID>/runtime/`에 복사하므로 실행 중인 worker에는 소스 변경이 적용되지 않습니다.
+새 실행 또는 `run_existing_exp.sh`로 재개할 때 현재 checkout의 코드를 사용합니다.
 
 ## 공통 warmup
 
@@ -168,34 +184,94 @@ timeout/중단 시 완료율은 100% 미만으로 끝날 수 있습니다.
 `RESULT_DIR/RUN_ID/` 아래에 저장하며 기존 RUN_ID를 덮어쓰지 않습니다.
 
 공통:
+
 - `plan.json`, `cases.tsv`: 확정한 조건·순서·warmup 설정.
 - `common_warmup.json`: 모든 케이스에서 공유한 실제 warmup workload.
+- `server-info.json`: 처음 준비된 서버의 모델/tokenizer 정보. run 폴더에 한 번만 저장.
 - `images.txt`: 확정한 이미지 ID.
 - `loadgen_container_id.txt`: 재사용한 부하발생기 ID.
-- `summary.csv`: 모든 수행 케이스의 결과.
+- `summary.csv`: 계획된 케이스와 보존된 실패 시도의 상태·측정 구간·결과.
 - `client.env`, `server.env`: 인증키를 포함할 수 있는 전달 파일. 공유하지 마세요.
 
 케이스별:
+
 - `server.log`, `server_command.txt`, `server.cid`: 서버 로그·옵션·ID.
 - `client.log`: KST 시각, 단계별 경과 시간, 본 측정 요청 진행률.
 - `status.json`: 진행 상태, 단계별 UTC 시각, 케이스 경과 시간.
 - `warmup_requests.jsonl`, `warmup_summary.json`: 준비 요청과 검증 결과/hash.
 - `idle_checks.jsonl`: 단계별 running/waiting 관측값.
 - `requests.jsonl`, `benchmark.json`: 본 측정의 요청별 기록과 요약.
-- `metrics_all.jsonl`: warmup부터 후처리까지의 raw /metrics 표본.
-- `metrics_measurement.jsonl`: 본 측정 UTC 구간에 들어가는 표본만 추출.
 - `metrics_before.prom`, `metrics_after.prom`: warmup을 제외한 누적 counter 차분용 snapshot.
 - `gpu_before.csv`, `gpu_after.csv`: 호스트 nvidia-smi가 있을 때 시작/끝 보조 snapshot.
 - `cache/`: 해당 서버의 컴파일 관련 cache. 케이스마다 별도 보관.
 
-GPU 시계열은 기존 DCGM/Prometheus에서 benchmark.json의
-`measurement_started_at_utc`~`measurement_finished_at_utc`로 조회하세요.
-1초 표본에는 그보다 짧은 피크가 누락될 수 있으며 짧은 측정이면 metrics_measurement가 비어 있을 수 있습니다.
+worker의 주기적인 `/metrics` 수집과 `metrics_all.jsonl`/`metrics_measurement.jsonl` 생성은 제거했습니다.
+기존 `METRICS_POLL_SECONDS` 설정도 사용하지 않습니다. 유휴 확인에 필요한 조회와 측정 전후 snapshot은 유지합니다.
+시계열은 기존 Prometheus에서 아래 CSV의 측정 구간으로 조회합니다.
+1초 표본에는 그보다 짧은 피크가 누락될 수 있습니다.
 Prometheus histogram/누적 counter의 전체 프로세스 값에는 warmup이 포함되므로 구간 차분을 사용하세요.
 TTFT는 client 첫 텍스트 수신까지, TPOT는 추정값, inter_chunk는 SSE chunk 간격이며 정확한 토큰별 ITL과 다릅니다.
 
 오류 시 기본 중단합니다. `CONTINUE_ON_ERROR=1`이면 실패한 서버를 정리한 후 다음 케이스를 수행합니다.
 Ctrl-C에서는 현재 worker와 모델 서버를 정리하고 중단합니다. 남은 부하발생기는 화면의 rm 명령으로 종료합니다.
+
+## 측정 구간 CSV와 메트릭 추출
+
+`summary.csv`는 계획 생성부터 존재하며, 측정 시작·응답 완료·실패·중단 시 갱신됩니다.
+임시 파일을 완성한 뒤 교체하므로 갱신 도중 기존 CSV가 잘리지 않습니다.
+측정 구간은 공통 warmup, 입력 준비, 측정 후 서버 유휴 확인을 제외합니다.
+중단된 요청은 client task 취소 정리를 마친 시각까지 기록합니다.
+
+| 열 | 의미 |
+| --- | --- |
+| `case` | `SS-MEDIUM-SMOOTH-rep01-seed42`와 같은 실험 종류 |
+| `attempt`, `case_dir` | 실행 시도 식별자와 run 기준 결과 경로. 재시도 전 결과도 별도 행으로 유지 |
+| `execution_mode` | 새 서버 또는 기존 서버에서 수행했는지 구분 |
+| `status` | 준비·측정·후처리를 포함한 전체 케이스 상태 |
+| `measurement_status` | 본 측정의 상태. 예: `ok`, `timeout`, `interrupted`, `request_failures` |
+| `measurement_start`, `measurement_end` | `20261218235800` 형식의 KST 시각. `--start`/`--end`에 바로 사용 |
+| `measurement_started_at_utc`, `measurement_finished_at_utc` | 소수 초를 보존한 UTC ISO 시각. CSV 일괄 추출에서 우선 사용 |
+| `measurement_duration_seconds` | warmup과 후처리를 제외한 실제 측정 소요시간(초) |
+| `error` | 실패·중단 원인. 기존 토큰 수·RPS·CV·지연 요약 열도 유지 |
+
+14자리 시각은 시작을 초 단위로 올림하고 종료를 내림해 측정 밖 표본을 포함하지 않습니다.
+안쪽 초 경계가 없는 짧은 구간은 이 두 열을 비우고 정밀 UTC 열을 사용합니다.
+측정 전에 실패하면 측정 시각이 비어 있습니다. 측정이 성공한 뒤 유휴 확인에 실패한 경우에는
+`status=failed`, `measurement_status=ok`로 구분하며 실제 측정 종료 시각을 보존합니다.
+`kill -9`나 전원 종료처럼 정리 코드를 실행할 수 없으면 시작만 남을 수 있습니다.
+이 경우 종료 시각을 추정하지 않으며, 완료된 다른 케이스의 구간은 계속 사용할 수 있습니다.
+
+추출 도구에는 pandas/numpy가 필요합니다. 아래 명령은 저장소 루트에서 실행합니다.
+
+```bash
+# CSV의 각 측정 구간을 순차 추출
+python3 metrics_python/getting_metrics_all.py \
+  --csv runs/20261219T134721-3356077/summary.csv
+
+# 주소나 저장 폴더를 바꾸려면
+python3 metrics_python/getting_metrics_all.py \
+  --csv runs/20261219T134721-3356077/summary.csv \
+  --prometheus http://localhost:9090 \
+  --out-dir result/20261219
+
+# 기존처럼 단일 구간만 추출
+python3 metrics_python/getting_metrics_all.py \
+  --start 20261218235800 --end 20261219000600
+
+# 기존 run의 benchmark/status로 새 형식 CSV만 재생성
+python3 case_worker.py summary --root runs/20261219T134721-3356077
+```
+
+일괄 추출 기본 저장 위치는 입력 CSV 옆의 `metrics_all/<attempt>_1s.csv`입니다.
+`attempt` 열이 없는 CSV는 `case`를 파일명으로 사용합니다.
+단일 구간은 기존처럼 `result/metrics_<시작>_<끝>_1s.csv`에 저장하며 `--out`으로 바꿀 수 있습니다.
+기본 Prometheus 주소는 `http://localhost:9090`입니다. Grafana 주소를 넣는 옵션은 아닙니다.
+
+시작·종료가 있는 실패/중단 구간도 추출하고, 둘 중 하나가 없는 행은 이유를 출력하고 건너뜁니다.
+기존 출력 파일은 덮어쓰지 않습니다. 조회나 저장에 실패한 행이 있어도 다음 행을 진행하고,
+하나라도 실패하면 종료코드 1을 반환합니다. 재추출하려면 새 `--out-dir`을 지정하세요.
+counter/histogram의 증가량은 해당 측정 구간 안의 표본끼리 차분하며, 구간 밖 warmup 표본을
+보충하지 않습니다. 따라서 첫 차분은 비어 있을 수 있고 결측을 0으로 채우지 않습니다.
 
 ## 검증 범위
 
@@ -263,5 +339,6 @@ SLO 임계값과 예측 시간 범위는 별도로 정의해야 합니다. CPU/�
 ```bash
 bash -n run_one_exp.sh
 bash -n run_whole_exp.sh
+bash -n run_existing_exp.sh
 python3 -m unittest discover -s tests -v
 ```

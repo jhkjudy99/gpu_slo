@@ -38,11 +38,12 @@ import importlib.metadata
 import statistics
 import uuid
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 SIZES = ("S", "M", "L")
 RATES = ("LOW", "MEDIUM", "HIGH")
@@ -344,9 +345,17 @@ class Config:
 
 
 def write_json(path: Path, value: object) -> None:
-    '''설정·요약 객체를 한글을 보존한 UTF-8 JSON으로 저장합니다.'''
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-                    encoding="utf-8")
+    '''중단 중에도 기존 설정·상태·결과 파일이 잘리지 않도록 교체합니다.'''
+    text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as sink:
+            sink.write(text)
+            sink.flush()
+            os.fsync(sink.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def arrival_schedule(case: Case, count: int) -> list[float]:
@@ -653,7 +662,8 @@ def summarize(case: Case, rows: list[dict], schedule: list[float], duration: flo
 
 
 async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
-                   directory: Path, *, progress_interval: float = 10.0) -> dict:
+                   directory: Path, *, progress_interval: float = 10.0,
+                   on_measurement: Callable[[dict], None] | None = None) -> dict:
     '''
     prompt 준비와 warmup 뒤 open-loop 도착 스케줄로 측정 요청을 전송합니다.
     응답을 기다린 뒤 다음 요청을 보내지 않고 예정 시각마다 별도 task를 만듭니다.
@@ -680,6 +690,7 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
     origin = time.perf_counter()
     timed_out = False
     interrupted = False
+    failure = None
     total = len(schedule)
 
     def report_progress(stage: str) -> None:
@@ -711,6 +722,9 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
         flush=True,
     )
     with (directory / "requests.jsonl").open("w", encoding="utf-8") as sink:
+        if on_measurement:
+            on_measurement(dict(measurement_started_at_utc=measurement_started_at,
+                                measurement_status='running'))
         async def produce() -> None:
             '''절대 예정 시각 기준으로 task를 만들고 마지막에 전체 응답 완료를 기다립니다.'''
             for index, offset in enumerate(schedule):
@@ -734,6 +748,8 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
             timed_out = True
         except asyncio.CancelledError:
             interrupted = True
+        except Exception as exc:
+            failure = exc
         finally:
             for task in tasks:
                 if not task.done():
@@ -743,16 +759,32 @@ async def run_case(session: Any, cfg: Config, case: Case, pool: list[int],
                 await asyncio.gather(progress_task, return_exceptions=True)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
-    result = summarize(case, records, schedule, time.perf_counter() - origin, timed_out)
+            # 응답/취소 정리까지만 측정합니다. 결과 직렬화와 서버 유휴 확인은 제외합니다.
+            measurement_finished_at = datetime.now(timezone.utc).isoformat()
+            duration = time.perf_counter() - origin
+            if on_measurement:
+                on_measurement(dict(measurement_finished_at_utc=measurement_finished_at,
+                                    measurement_duration_seconds=round(duration, 6)))
+    result = summarize(case, records, schedule, duration, timed_out)
     result["measurement_started_at_utc"] = measurement_started_at
-    result["measurement_finished_at_utc"] = datetime.now(timezone.utc).isoformat()
+    result["measurement_finished_at_utc"] = measurement_finished_at
+    result["measurement_duration_seconds"] = round(duration, 6)
     if interrupted:
         result["status"] = "interrupted"
+    elif failure:
+        result["status"] = "failed"
+    result["measurement_status"] = result["status"]
     result["errors_sample"] = [row["error"] for row in records if row["error"]][:5]
+    if failure:
+        result["errors_sample"].append(f'{type(failure).__name__}: {failure}')
     write_json(directory / "benchmark.json", result)
+    if on_measurement:
+        on_measurement({key: value for key, value in result.items() if key.startswith('measurement_')})
     report_progress(f"END status={result['status']}")
     if interrupted:
         raise asyncio.CancelledError
+    if failure:
+        raise failure
     return result
 
 
