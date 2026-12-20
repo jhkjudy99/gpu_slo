@@ -244,15 +244,15 @@ Ctrl-C에서는 현재 worker와 모델 서버를 정리하고 중단합니다. 
 추출 도구에는 pandas/numpy가 필요합니다. 아래 명령은 저장소 루트에서 실행합니다.
 
 ```bash
-# CSV의 각 측정 구간을 순차 추출
+# CSV의 각 측정 구간을 조회해 metrics_all.csv 하나로 저장
 python3 metrics_python/getting_metrics_all.py \
   --csv runs/20261219T134721-3356077/summary.csv
 
-# 주소나 저장 폴더를 바꾸려면
+# 주소나 저장 파일을 바꾸려면
 python3 metrics_python/getting_metrics_all.py \
   --csv runs/20261219T134721-3356077/summary.csv \
   --prometheus http://localhost:9090 \
-  --out-dir result/20261219
+  --out result/20261219_metrics.csv
 
 # 기존처럼 단일 구간만 추출
 python3 metrics_python/getting_metrics_all.py \
@@ -262,16 +262,22 @@ python3 metrics_python/getting_metrics_all.py \
 python3 case_worker.py summary --root runs/20261219T134721-3356077
 ```
 
-일괄 추출 기본 저장 위치는 입력 CSV 옆의 `metrics_all/<attempt>_1s.csv`입니다.
-`attempt` 열이 없는 CSV는 `case`를 파일명으로 사용합니다.
+일괄 추출은 입력 CSV 옆의 `metrics_all.csv` 한 파일로 저장합니다.
+열 순서는 `case,time_kst,지표1,지표2,...`이며 `case` 값은 `summary.csv`와 같습니다.
+기존 `summary.csv`는 실험 전체 결과를 보관하며, 지연 통계·실패 수를 매초 행에 반복해서 붙이지 않습니다.
+재시도는 같은 `case`의 다른 시간 구간으로 포함합니다. 재시도 결과를 연결할 때는
+`summary.csv`의 `attempt`와 측정 시작·종료 구간도 함께 확인합니다.
+케이스마다 존재하는 지표가 다르면 전체 지표 열을 합치고 해당 케이스에 없는 값은 비워 둡니다.
 단일 구간은 기존처럼 `result/metrics_<시작>_<끝>_1s.csv`에 저장하며 `--out`으로 바꿀 수 있습니다.
 기본 Prometheus 주소는 `http://localhost:9090`입니다. Grafana 주소를 넣는 옵션은 아닙니다.
 
 시작·종료가 있는 실패/중단 구간도 추출하고, 둘 중 하나가 없는 행은 이유를 출력하고 건너뜁니다.
 기존 출력 파일은 덮어쓰지 않습니다. 조회나 저장에 실패한 행이 있어도 다음 행을 진행하고,
-하나라도 실패하면 종료코드 1을 반환합니다. 재추출하려면 새 `--out-dir`을 지정하세요.
+하나라도 실패하면 성공한 구간들을 저장한 뒤 종료코드 1을 반환합니다.
+추출된 구간이 없으면 출력 파일을 만들지 않습니다. 재추출하려면 새 `--out` 경로를 지정하세요.
 counter/histogram의 증가량은 해당 측정 구간 안의 표본끼리 차분하며, 구간 밖 warmup 표본을
-보충하지 않습니다. 따라서 첫 차분은 비어 있을 수 있고 결측을 0으로 채우지 않습니다.
+보충하지 않습니다. 각 케이스에서 계산을 끝낸 뒤 행을 합치므로 케이스 간 차분이나 빈 시간대 행을
+추가하지 않습니다. 첫 차분은 비어 있을 수 있고 결측을 0으로 채우지 않습니다.
 
 ## 검증 범위
 

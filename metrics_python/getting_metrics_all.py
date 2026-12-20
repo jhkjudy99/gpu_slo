@@ -8,7 +8,8 @@ result/metrics_<시작>_<끝>_1s.csv : 행 = 1초(KST), 열 = series
   - 값이 없는 초는 비워 둔다 (수집이 빠진 구간이 그대로 보인다)
 
 단일 구간: --start 20261218235800 --end 20261219000600
-일괄 추출: --csv runs/<RUN_ID>/summary.csv [--out-dir 저장폴더]
+일괄 추출: --csv runs/<RUN_ID>/summary.csv [--out 통합.csv]
+일괄 결과는 summary.csv 옆의 metrics_all.csv 하나이며, 첫 열 case로 실험을 구분한다.
 CSV는 정밀한 UTC 측정 시각을 우선 사용하며, 시작/종료가 없는 케이스는 건너뛴다.
 원본 시계열은 Prometheus에 남아 있다 (retention 범위 안).
 """
@@ -264,14 +265,14 @@ def save_csv(frame, out):
         os.link(tmp, out)
     finally:
         os.unlink(tmp)
+    rows, cols = frame.shape
+    print(f"분석용 {rows:,}행 × {cols + frame.index.nlevels:,}열 → {out.resolve()}")
 
 
-def export_range(args, start, end, out):
-    """측정 구간 안의 표본만 조회하고 기존 파일을 덮어쓰지 않는다."""
+def read_range(args, start, end):
+    """한 측정 구간 안의 표본만 조회해 1초 wide 표를 만든다."""
     if end < start:
         raise ValueError("종료 시각이 시작 시각보다 빠릅니다.")
-    if out.exists():
-        raise FileExistsError(f"이미 있는 파일입니다: {out}")
     print(f"구간(KST): {kst(start)} ~ {kst(end)}", file=sys.stderr)
     store, seen, histograms = fetch_all(args, to_ms(start, ceil=True), to_ms(end))
     if not store:
@@ -283,15 +284,12 @@ def export_range(args, start, end, out):
 
     df = to_long(store)
     del store
-    result = to_wide(df)
-    save_csv(result, out)
-    rows, cols = result.shape
-    print(f"분석용 {rows:,}초 × {cols:,}열 → {out.resolve()}")
+    return to_wide(df)
 
 
-def export_csv(args):
-    """summary.csv의 측정 구간을 순서대로 추출한다. 일부 실패해도 다음 케이스를 처리한다."""
-    out_dir = args.out_dir or args.csv.parent / "metrics_all"
+def export_csv(args, out):
+    """케이스별로 계산한 지표를 case 열이 있는 CSV 하나로 모은다."""
+    frames, cases = [], []
     exported = skipped = failed = 0
     with args.csv.open(encoding="utf-8-sig", newline="") as source:
         reader = csv.DictReader(source)
@@ -303,9 +301,8 @@ def export_csv(args):
         for line, row in enumerate(reader, 2):
             case = (row.get("case") or "").strip()
             try:
-                name = (row.get("attempt") or case).strip()
-                if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value) for value in (case, name)):
-                    raise ValueError("case/attempt는 영문·숫자로 시작하고 영문·숫자·점·밑줄·하이픈만 포함해야 합니다.")
+                if not case:
+                    raise ValueError("case가 비어 있습니다.")
                 start, end = ((row.get(key) or "").strip() for key in utc)
                 # UTC 한쪽만 있으면 미완료 구간이다. 둥근 시각으로 대체하지 않는다.
                 if not start and not end:
@@ -315,11 +312,18 @@ def export_csv(args):
                     state = row.get("measurement_status") or row.get("status") or "unknown"
                     print(f"SKIP {case}: 측정 시작/종료 없음 (status={state})", file=sys.stderr)
                     continue
-                export_range(args, parse_time(start), parse_time(end), out_dir / f"{name}_1s.csv")
+                print(f"CASE {case}", file=sys.stderr)
+                frame = read_range(args, parse_time(start), parse_time(end))
+                frames.append(frame)
+                cases.append(case)
                 exported += 1
             except (OSError, ValueError, argparse.ArgumentTypeError) as error:
                 failed += 1
                 print(f"FAILED CSV {line}행 {case}: {error}", file=sys.stderr)
+    if frames:
+        # 구간별 차분을 끝낸 뒤 합칩니다. 케이스 사이 공백이나 counter 차분을 만들지 않습니다.
+        result = pd.concat(frames, keys=cases, names=["case"], sort=False).sort_index(axis=1)
+        save_csv(result, out)
     print(f"일괄 추출: 성공 {exported}, 건너뜀 {skipped}, 실패 {failed}")
     return 1 if failed else 0
 
@@ -329,9 +333,8 @@ def main(argv=None):
     parser.add_argument("--start", type=parse_time, help="시작 시각 KST (포함). 예: 20261209170500")
     parser.add_argument("--end", type=parse_time, help="종료 시각 KST (포함). 예: 20261209171500")
     parser.add_argument("--out", type=Path,
-                        help="단일 구간 CSV 경로 (기본: ./result/metrics_<시작>_<끝>_1s.csv)")
+                        help="저장할 CSV 경로 (일괄 기본: 입력 CSV 옆의 metrics_all.csv)")
     parser.add_argument("--csv", type=Path, help="케이스별 측정 구간이 기록된 summary.csv")
-    parser.add_argument("--out-dir", type=Path, help="일괄 저장 폴더 (기본: 입력 CSV와 같은 폴더의 metrics_all/)")
     parser.add_argument("--prometheus", default="http://localhost:9090", help="Prometheus 주소")
     parser.add_argument("--match", default=DEFAULT_MATCH, help="조회할 series 셀렉터 (기본: vllm|dcgm|node job)")
     parser.add_argument("--chunk", type=positive_minutes, default=60, help="한 번에 조회할 구간(분, 기본 60)")
@@ -340,16 +343,20 @@ def main(argv=None):
                         help="동시 조회 수 (기본 4)")
     args = parser.parse_args(argv)
     if args.csv:
-        if args.start is not None or args.end is not None or args.out is not None:
-            parser.error("--csv는 --start/--end/--out과 함께 사용할 수 없습니다.")
-    elif args.start is None or args.end is None or args.out_dir is not None:
-        parser.error("단일 추출은 --start와 --end가 필요하며, --out-dir은 --csv와 함께 사용합니다.")
+        if args.start is not None or args.end is not None:
+            parser.error("--csv는 --start/--end와 함께 사용할 수 없습니다.")
+        out = args.out or args.csv.parent / "metrics_all.csv"
+    elif args.start is None or args.end is None:
+        parser.error("단일 추출은 --start와 --end가 필요합니다.")
+    else:
+        out = args.out or Path("result") / f"metrics_{kst(args.start, True)}_{kst(args.end, True)}_1s.csv"
     if not re.fullmatch(r"[A-Za-z_:][A-Za-z0-9_:]*(\{.*\})?|\{.+\}", args.match.strip()):
         parser.error('--match는 series 셀렉터여야 합니다. 예: \'{job="vllm"}\' 또는 vllm:num_requests_waiting')
+    if out.exists():
+        raise FileExistsError(f"이미 있는 파일입니다: {out}")
     if args.csv:
-        return export_csv(args)
-    out = args.out or Path("result") / f"metrics_{kst(args.start, True)}_{kst(args.end, True)}_1s.csv"
-    export_range(args, args.start, args.end, out)
+        return export_csv(args, out)
+    save_csv(read_range(args, args.start, args.end), out)
     return 0
 
 
